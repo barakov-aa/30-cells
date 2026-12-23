@@ -19,6 +19,7 @@ window.ListEditor = (() => {
     let query = '';
     let loaded = false;
     let saving = Promise.resolve();
+    let revision = 0;
     let undoItem = null;
     let undoTimer = null;
 
@@ -101,16 +102,20 @@ window.ListEditor = (() => {
     }
 
     function persist() {
+      // Не затираем новые карточки ответом на предыдущее сохранение.
+      const currentRevision = ++revision;
       setStatus('Сохранение…');
       saving = saving
         .then(() => api('PUT', url, { [key]: data }))
         .then((res) => {
+          if (currentRevision !== revision) return;
           data = res[key];
           setStatus('✓ Сохранено');
           renderNav();
           if (editing === -1) renderList();
         })
         .catch(async (err) => {
+          if (currentRevision !== revision) return;
           toast(err.message, true);
           setStatus('');
           await load();

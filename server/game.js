@@ -80,7 +80,7 @@ const GUEST_POOL_INFO = {
   rules: 'Слова и выражения про гостей игры. Выпадают только на грани «?»; задание к ним (объяснить словами, жестами или рисование) выбирается случайно.',
 };
 
-const DIE_FACES = ['yesno', 'talk', 'gestures', 'music', 'drawing', 'random'];
+const DIE_FACES = [...TASK_CATEGORIES, GUEST_POOL];
 
 const TEAM_COLORS = [
   { hex: '#e53935', name: 'Красные' },
@@ -295,37 +295,174 @@ function removeTeam(game, teamId) {
 
 // ---------- История (отмена) ----------
 
-// В снимок попадают только игровые показатели: состав команд и игроки
-// не откатываются, чтобы отмена не «выкидывала» только что подключившихся.
-function snapshot(game, label) {
+// Состав, имена и порядок команд остаются актуальными. Колода общая для всей партии:
+// показанные карточки сохраняем отдельно только при сбросе, который начинает новую партию.
+function snapshot(game, label, action, extra = {}) {
   const state = {
     status: game.status,
-    teams: game.teams.map((t) => ({ id: t.id, position: t.position, doubles: t.doubles, turnsTaken: t.turnsTaken })),
+    teams: game.teams.map(({ id, position, doubles, turnsTaken, traps, triggeredTraps }) =>
+      ({ id, position, doubles, turnsTaken, traps, triggeredTraps })),
+    trapsPerTeam: game.trapsPerTeam,
+    boost: Boolean(game.boost),
     currentTeamId: currentTeam(game)?.id || null,
     turnNumber: game.turnNumber,
     turn: game.turn,
+    lastTurn: game.lastTurn,
     winnerTeamId: game.winnerTeamId,
+    ...extra,
   };
-  game.history.push({ label, ts: Date.now(), state: JSON.parse(JSON.stringify(state)) });
+  game.history.push({ id: newId(), label, action, ts: Date.now(), state: JSON.parse(JSON.stringify(state)) });
   if (game.history.length > HISTORY_LIMIT) game.history.splice(0, game.history.length - HISTORY_LIMIT);
 }
 
-function undo(game) {
-  const entry = game.history.pop();
-  if (!entry) fail('Нечего отменять');
-  const { state } = entry;
-  for (const saved of state.teams) {
-    const team = game.teams.find((t) => t.id === saved.id);
-    if (team) Object.assign(team, saved);
+// На открытом задании отменяется именно этот бросок, а не результат предыдущей команды.
+// Если ведущий успел что-то исправить в этом же задании, сначала отменяется его правка.
+function undoPlan(game, now) {
+  const entry = game.history.at(-1);
+  const turn = game.turn;
+  if (turn && entry?.state.turn?.id !== turn.id) {
+    const after = { ...game, teams: game.teams.map((t) => ({ ...t })), log: [] };
+    adminCancelTurn(after);
+    const movie = turn.kind === 'movie';
+    return {
+      after, id: turn.id, roll: true,
+      action: movie ? 'Отменить карточку' : 'Отменить бросок',
+      label: `Ход ${game.turnNumber + 1} · «${currentTeam(game).name}» · ${CATEGORIES[turn.category].title}`,
+    };
   }
-  const idx = game.teams.findIndex((t) => t.id === state.currentTeamId);
-  game.currentTeamIdx = idx === -1 ? 0 : idx;
-  game.status = state.status;
-  game.turnNumber = state.turnNumber;
-  game.turn = state.turn && game.teams.some((t) => t.id === state.turn.teamId) ? state.turn : null;
-  game.winnerTeamId = state.winnerTeamId;
-  game.lastTurn = null;
-  log(game, `Администратор отменил: ${entry.label}`);
+  if (!entry) return null;
+  const { state } = entry;
+  const teams = game.teams.map((team) => {
+    const saved = state.teams.find((t) => t.id === team.id);
+    return { ...team, ...saved };
+  });
+  const after = {
+    ...game, teams,
+    currentTeamIdx: Math.max(0, teams.findIndex((t) => t.id === state.currentTeamId)),
+    status: state.status, turnNumber: state.turnNumber,
+    winnerTeamId: state.winnerTeamId, lastTurn: state.lastTurn || null,
+    boost: state.boost ?? game.boost, trapsPerTeam: state.trapsPerTeam ?? game.trapsPerTeam,
+    turn: state.turn && teams.some((t) => t.id === state.turn.teamId) ? { ...state.turn } : null,
+  };
+  if (after.turn && turn?.id === after.turn.id) {
+    // Правка во время задания не должна перематывать таймер или стирать свежий рисунок.
+    if (after.turn.phase === 'prepare' && turn.doubled && turn.phase !== 'prepare') {
+      const team = findTeam(after, turn.teamId);
+      team.doubles = Math.max(0, team.doubles - 1);
+    }
+    after.turn = turn;
+  } else if (after.turn?.phase === 'timer') {
+    // Возвращаем ровно столько времени, сколько оставалось в момент прерывания.
+    const left = Math.max(0, after.turn.endsAt - entry.ts);
+    after.turn.endsAt = now + left;
+    after.turn.startedAt = after.turn.endsAt - after.turn.seconds * 1000;
+    if (!left) expireTimer(after, now);
+  }
+  // В старых сбросах колода не сохранялась. Восстанавливаем всё, что уцелело в журнале ходов.
+  const legacyReset = !state.usedCardKeys && entry.label === 'сброс игры';
+  if (state.usedCardKeys || legacyReset) {
+    const seen = new Set([...(state.usedCardKeys || []), ...(game.usedCardKeys || [])]);
+    if (legacyReset) {
+      for (let i = game.history.length - 1; i >= 0; i -= 1) {
+        const past = game.history[i];
+        if (past !== entry && past.label === 'сброс игры') break;
+        const t = past.state.turn;
+        if (t?.card) seen.add(cardKey(t.fromPool ? GUEST_POOL : t.category, t.card));
+      }
+    }
+    after.usedCardKeys = [...seen];
+    after.usedComplications = [...new Set([...(state.usedComplications || []), ...(game.usedComplications || [])])];
+  }
+  return { after, id: entry.id || entry.ts, label: entry.label, action: entry.action || 'Отменить действие', legacyReset };
+}
+
+function nextStep(game, now, liveTurn) {
+  if (game.status === 'lobby') return 'Сбор команд. Ведущий сможет начать игру.';
+  if (game.status === 'finished') {
+    const winner = game.teams.find((t) => t.id === game.winnerTeamId);
+    return winner ? `Игра окончена. Победитель — «${winner.name}».` : 'Игра завершена без победителя.';
+  }
+  const team = currentTeam(game);
+  if (!team) return 'Нет команд. Добавьте команду, чтобы продолжить.';
+  const turn = game.turn;
+  const prefix = `Ход ${game.turnNumber + 1} · «${team.name}»`;
+  if (!turn) {
+    return isMovieCell(team.position)
+      ? `${prefix}. Возьмите карточку «Кино». Если их больше нет, бросьте кубик.`
+      : `${prefix}. Команда бросает кубик.`;
+  }
+  const task = `${prefix} · ${CATEGORIES[turn.category].title}${turn.doubled ? ' с удвоением' : ''}`;
+  if (turn.phase === 'prepare') return `${task}. Можно запустить таймер.`;
+  if (turn.phase === 'timer') {
+    if (turn === liveTurn) return `${task}. Таймер продолжит идти.`;
+    const timer = Math.ceil((turn.endsAt - now) / 1000);
+    return `${task}. Таймер возобновится, осталось ${timer} сек.`;
+  }
+  return `${task}. ${turn.kind === 'movie' ? 'Укажите число угаданных фильмов.' : 'Укажите результат задания.'}`;
+}
+
+// Описание строится по тому же состоянию, которое применит сервер. В ответ не попадают
+// содержимое карточки, рисунок, данные игроков и сами снимки истории.
+function describeUndo(game, plan, now) {
+  if (!plan) return null;
+  const { after, action, label } = plan;
+  const changes = [];
+  function diff(field, from, to) {
+    if (from !== to) changes.push([field, String(from), String(to)]);
+  }
+  const status = (g) => ({ lobby: 'Сбор команд', playing: 'Идёт игра', finished: 'Завершена' })[g.status];
+  const active = (g) => g.status === 'playing' ? currentTeam(g)?.name || '—' : '—';
+  const cells = (list) => list?.join(', ') || 'нет';
+  const winner = (g) => g.teams.find((t) => t.id === g.winnerTeamId)?.name || '—';
+  const phase = (g) => {
+    if (g.status !== 'playing') return '—';
+    if (!g.turn) return 'Выбор задания';
+    return { prepare: 'Подготовка', timer: 'Идёт таймер', result: 'Ввод результата' }[g.turn.phase];
+  };
+  diff('Статус', status(game), status(after));
+  diff('Победитель', winner(game), winner(after));
+  diff('Чей ход', active(game), active(after));
+  if (game.status === 'playing' && after.status === 'playing') diff('Этап', phase(game), phase(after));
+  diff('Показано карточек', game.usedCardKeys?.length || 0, after.usedCardKeys?.length || 0);
+  diff('Ускорение', game.boost ? '×2' : 'выкл.', after.boost ? '×2' : 'выкл.');
+  diff('Ловушек на команду', game.trapsPerTeam, after.trapsPerTeam);
+  after.teams.forEach((team, i) => {
+    const was = game.teams[i];
+    diff(`${team.name} · клетка`, was.position, team.position);
+    diff(`${team.name} · удвоения`, was.doubles, team.doubles);
+    diff(`${team.name} · ловушки`, cells(was.traps), cells(team.traps));
+    diff(`${team.name} · сработавшие ловушки`, cells(was.triggeredTraps), cells(team.triggeredTraps));
+  });
+  const next = nextStep(after, now, game.turn);
+  let note = 'Все показанные карточки останутся использованными.';
+  if (after.turn) note = 'На экране будет та же карточка. В колоду она не вернётся.';
+  if (plan.legacyReset) note = 'Сброс сделан в старой версии. Удастся исключить только карточки, сохранившиеся в истории. Некоторые задания могут повториться.';
+  const preview = { action, label, changes, next, note };
+  // Привязка подтверждения к показанному шагу, в том числе при двух открытых панелях.
+  const key = [plan.id, game.turn?.id, game.turn?.phase, game.turn?.doubled, preview];
+  preview.token = crypto.createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  return preview;
+}
+
+function previewUndo(game, now = Date.now()) {
+  return describeUndo(game, undoPlan(game, now), now);
+}
+
+function undo(game, token, now = Date.now()) {
+  const plan = undoPlan(game, now);
+  if (!plan) fail('Нечего отменять');
+  if (token !== undefined && token !== describeUndo(game, plan, now).token) {
+    fail('Игра изменилась. Откройте отмену ещё раз.');
+  }
+  const { after, roll, label } = plan;
+  if (roll) return adminCancelTurn(game);
+  const entry = game.history.pop();
+  after.teams.forEach((team, i) => Object.assign(game.teams[i], team));
+  for (const key of ['currentTeamIdx', 'status', 'turnNumber', 'turn', 'lastTurn', 'winnerTeamId',
+    'trapsPerTeam', 'boost', 'usedCardKeys', 'usedComplications']) {
+    game[key] = after[key];
+  }
+  log(game, `Администратор отменил: ${label}`);
   return entry;
 }
 
@@ -342,7 +479,8 @@ function isMovieCell(cell) {
 function startGame(game) {
   if (game.status === 'playing') fail('Игра уже идёт');
   if (game.teams.length === 0) fail('Нужна хотя бы одна команда');
-  snapshot(game, 'старт игры');
+  if (game.status === 'finished') snapshot(game, 'Продолжение игры', 'Отменить продолжение');
+  else snapshot(game, 'Начало игры', 'Отменить старт');
   game.status = 'playing';
   game.winnerTeamId = null;
   game.currentTeamIdx = 0;
@@ -356,8 +494,12 @@ function startGame(game) {
   }
 }
 
-function resetGame(game) {
-  snapshot(game, 'сброс игры');
+function resetGame(game, cards) {
+  if (!game.usedCardKeys && cards) usedCardSet(game, cards);
+  snapshot(game, 'Сброс игры', 'Отменить сброс', {
+    usedCardKeys: game.usedCardKeys || [], usedComplications: game.usedComplications || [],
+  });
+  game.lastTurn = null;
   for (const team of game.teams) {
     team.position = START_CELL;
     team.doubles = DOUBLES_PER_TEAM;
@@ -432,23 +574,28 @@ function parseTrapCells(input) {
 }
 
 function adminSetTraps(game, teamId, cells) {
-  const team = findTeam(game, teamId);
-  team.traps = parseTrapCells(cells);
+  adminSetTeam(game, teamId, { traps: cells });
 }
 
 function adminRegenerateTraps(game, { teamId = null, count } = {}, rng = Math.random) {
+  const teams = teamId ? [findTeam(game, teamId)] : game.teams;
+  let nextCount = game.trapsPerTeam;
   if (count !== undefined && count !== null && count !== '') {
     const n = Math.round(Number(count));
     if (Number.isNaN(n) || n < 0 || n > TRAP_MAX_CELL - TRAP_MIN_CELL + 1) {
       fail(`Количество ловушек — от 0 до ${TRAP_MAX_CELL - TRAP_MIN_CELL + 1}`);
     }
-    game.trapsPerTeam = n;
+    nextCount = n;
   }
-  const teams = teamId ? [findTeam(game, teamId)] : game.teams;
-  for (const team of teams) {
-    team.traps = randomTraps(trapsPerTeam(game), rng);
+  const layouts = teams.map(() => randomTraps(nextCount, rng));
+  if (nextCount === game.trapsPerTeam && teams.every((t, i) =>
+    !t.triggeredTraps.length && t.traps.join() === layouts[i].join())) return;
+  snapshot(game, teamId ? `Новые ловушки · «${teams[0].name}»` : 'Новые ловушки всех команд', 'Отменить расстановку');
+  game.trapsPerTeam = nextCount;
+  teams.forEach((team, i) => {
+    team.traps = layouts[i];
     team.triggeredTraps = [];
-  }
+  });
 }
 
 /** Усложнение для категории: сначала те, что ещё не выпадали в этой игре. */
@@ -543,9 +690,7 @@ function duplicateWords(cards) {
   return [...count].filter(([, n]) => n > 1).map(([word]) => word);
 }
 
-function drawCard(game, category, cards, rng) {
-  const free = availableCards(game, category, cards);
-  if (free.length === 0) return null;
+function drawCard(game, category, free, rng) {
   const card = pick(free, rng);
   game.usedCardKeys.push(cardKey(category, card));
   return Array.isArray(card) ? card.slice() : card;
@@ -577,38 +722,34 @@ function roll(game, cards, rng = Math.random, complications = {}) {
   if (game.turn) fail('Ход уже начат');
   ensureTraps(game);
   const team = currentTeam(game);
-  const has = (category) => availableCards(game, category, cards).length > 0;
-  // На клетке «Кино» без оставшихся карточек команда бросает кубик как обычно.
-  const movieFallback = isMovieCell(team.position) && !has('movies');
-  const movie = isMovieCell(team.position) && !movieFallback;
+  // Список свободных карточек живёт один бросок. Ведущий может менять колоды между ходами.
+  const decks = {};
+  const free = (key) => (decks[key] ??= availableCards(game, key, cards));
+  const has = (key) => free(key).length > 0;
+  const movie = isMovieCell(team.position) && has('movies');
+  const movieFallback = isMovieCell(team.position) && !movie;
   let face = null;
-  let category;
-  let substitutedFrom = null;
+  let category = 'movies';
   let fromPool = false;
   let poolFallback = false;
-  if (movie) {
-    category = 'movies';
-  } else {
-    face = pick(DIE_FACES, rng);
-    category = face === 'random' ? pick(RANDOM_TASKS, rng) : face;
-    if (face === 'random' && has(GUEST_POOL)) {
-      fromPool = true;
-    } else if (face === 'random' && (cards[GUEST_POOL] || []).length > 0) {
-      // Пул «?» заполнен, но слова закончились — берём карточку из обычной колоды задания.
-      poolFallback = true;
+  if (!movie) {
+    // Каждая доступная грань имеет один шанс независимо от размера колоды.
+    const guests = has(GUEST_POOL);
+    const randomTasks = guests ? RANDOM_TASKS : RANDOM_TASKS.filter(has);
+    const faces = DIE_FACES.filter((key) => key === GUEST_POOL ? randomTasks.length > 0 : has(key));
+    if (!faces.length) {
+      fail('Все карточки заданий в этой игре уже использованы. Добавьте новые на вкладке «Карточки» в панели администратора.');
     }
-    if (!fromPool && !has(category)) {
-      // «?» заменяется только на задания, допустимые для «?».
-      const alternatives = (face === 'random' ? RANDOM_TASKS : TASK_CATEGORIES).filter(has);
-      if (alternatives.length === 0) {
-        fail('Все карточки заданий в этой игре уже использованы. Добавьте новые на вкладке «Карточки» в панели администратора.');
-      }
-      substitutedFrom = category;
-      category = pick(alternatives, rng);
+    face = pick(faces, rng);
+    category = face;
+    if (face === GUEST_POOL) {
+      category = pick(randomTasks, rng);
+      fromPool = guests;
+      poolFallback = !guests && (cards[GUEST_POOL] || []).length > 0;
     }
   }
-  // Слово из пула «?» — одно, в формате обычной карточки.
-  const card = drawCard(game, fromPool ? GUEST_POOL : category, cards, rng);
+  const source = fromPool ? GUEST_POOL : category;
+  const card = drawCard(game, source, free(source), rng);
   const roles = teamRoles(game, team);
   const onTrap = team.traps.includes(team.position);
   const trap = onTrap ? { cell: team.position, text: pickComplication(game, category, complications, rng) } : null;
@@ -632,7 +773,6 @@ function roll(game, cards, rng = Math.random, complications = {}) {
     guesserId: roles.guesserId,
     waitingIds: roles.waitingIds,
     strokes: [],
-    substitutedFrom,
     movieFallback,
     fromPool,
     poolFallback,
@@ -640,9 +780,6 @@ function roll(game, cards, rng = Math.random, complications = {}) {
   };
   if (movieFallback) {
     log(game, `Карточки «Кино» закончились — «${team.name}» бросает кубик`);
-  }
-  if (substitutedFrom) {
-    log(game, `В категории «${CATEGORIES[substitutedFrom].title}» закончились карточки — задание заменено на «${CATEGORIES[category].title}»`);
   }
   if (movie) {
     log(game, `«${team.name}» на клетке ${team.position} — тянет карточку «Кино»`);
@@ -742,9 +879,10 @@ function resolve(game, result) {
   requirePhase(game, 'result');
   const turn = game.turn;
   const team = findTeam(game, turn.teamId);
-  snapshot(game, `ход команды «${team.name}»`);
   const multiplier = turn.kind === 'movie' ? 1 : pointsMultiplier(game);
   const { delta, success, guessed } = computeDelta(turn, result || {}, multiplier);
+  const outcome = turn.kind === 'movie' ? `угадано ${guessed} из ${MOVIE_TITLES_PER_CARD}` : success ? 'успех' : 'неудача';
+  snapshot(game, `Ход ${game.turnNumber + 1} · «${team.name}» · ${CATEGORIES[turn.category].title} · ${outcome}`, 'Отменить результат');
   const from = team.position;
   team.position = clampCell(from + delta);
 
@@ -793,6 +931,7 @@ function resolve(game, result) {
 function adminSetBoost(game, on) {
   const value = Boolean(on);
   if (Boolean(game.boost) === value) return;
+  snapshot(game, value ? 'Включение ускорения' : 'Выключение ускорения', value ? 'Отменить включение' : 'Отменить выключение');
   game.boost = value;
   log(game, value
     ? `⚡ Ведущий включил ускорение: баллы за правильные ответы ×${BOOST_MULTIPLIER}`
@@ -801,24 +940,27 @@ function adminSetBoost(game, on) {
 
 function adminSetTeam(game, teamId, fields) {
   const team = findTeam(game, teamId);
-  snapshot(game, `правка команды «${team.name}»`);
+  const next = {};
   const changes = [];
   if (fields.position !== undefined && fields.position !== null && fields.position !== '') {
     const pos = clampCell(Number(fields.position));
     if (Number.isNaN(pos)) fail('Неверная клетка');
     if (pos !== team.position) changes.push(`клетка ${team.position} → ${pos}`);
-    team.position = pos;
+    next.position = pos;
   }
   if (fields.doubles !== undefined && fields.doubles !== null && fields.doubles !== '') {
     const doubles = Math.max(0, Math.min(9, Math.round(Number(fields.doubles))));
     if (Number.isNaN(doubles)) fail('Неверное количество фишек');
     if (doubles !== team.doubles) changes.push(`удвоения ${team.doubles} → ${doubles}`);
-    team.doubles = doubles;
+    next.doubles = doubles;
   }
-  if (changes.length === 0) {
-    game.history.pop();
-    return;
+  if (fields.traps !== undefined) {
+    next.traps = parseTrapCells(fields.traps);
+    if (team.traps.join() !== next.traps.join()) changes.push('изменены ловушки');
   }
+  if (!changes.length) return;
+  snapshot(game, `Правка команды «${team.name}»`, 'Отменить правку');
+  Object.assign(team, next);
   log(game, `Администратор: «${team.name}» — ${changes.join(', ')}`);
   if (game.status === 'playing' && team.position >= BOARD_SIZE) {
     game.status = 'finished';
@@ -835,7 +977,7 @@ function adminSetTeam(game, teamId, fields) {
 function adminSetCurrentTeam(game, teamId) {
   const idx = game.teams.findIndex((t) => t.id === teamId);
   if (idx === -1) fail('Команда не найдена');
-  snapshot(game, 'смена очереди хода');
+  snapshot(game, `Передача хода команде «${game.teams[idx].name}»`, 'Отменить передачу');
   game.currentTeamIdx = idx;
   game.turn = null;
   log(game, `Администратор передал ход команде «${game.teams[idx].name}»`);
@@ -844,7 +986,7 @@ function adminSetCurrentTeam(game, teamId) {
 function adminSkipTurn(game) {
   requirePlaying(game);
   const team = currentTeam(game);
-  snapshot(game, `пропуск хода «${team.name}»`);
+  snapshot(game, `Пропуск хода команды «${team.name}»`, 'Отменить пропуск');
   advanceTurn(game);
   log(game, `Администратор пропустил ход команды «${team.name}»`);
 }
@@ -852,7 +994,6 @@ function adminSkipTurn(game) {
 function adminCancelTurn(game) {
   requirePlaying(game);
   if (!game.turn) fail('Ход ещё не начат');
-  snapshot(game, 'отмена броска');
   const team = findTeam(game, game.turn.teamId);
   if (game.turn.doubled && game.turn.phase !== 'prepare') team.doubles += 1;
   // Бросок отменён — снятая этим броском ловушка возвращается на поле.
@@ -860,10 +1001,19 @@ function adminCancelTurn(game) {
   if (trapCell && !team.traps.includes(trapCell)) {
     team.traps = [...team.traps, trapCell].sort((a, b) => a - b);
     const i = (team.triggeredTraps || []).lastIndexOf(trapCell);
-    if (i !== -1) team.triggeredTraps.splice(i, 1);
+    if (i !== -1) team.triggeredTraps = team.triggeredTraps.filter((_, idx) => idx !== i);
   }
+  const what = game.turn.kind === 'movie' ? 'карточку «Кино»' : 'бросок';
   game.turn = null;
-  log(game, `Администратор отменил бросок команды «${team.name}», можно бросать заново`);
+  log(game, `Администратор отменил ${what} команды «${team.name}». Показанная карточка остаётся использованной.`);
+}
+
+function adminFinishGame(game) {
+  requirePlaying(game);
+  snapshot(game, 'Завершение игры', 'Отменить завершение');
+  game.status = 'finished';
+  game.turn = null;
+  log(game, 'Администратор завершил игру');
 }
 
 function adminMoveTeam(game, teamId, direction) {
@@ -933,6 +1083,8 @@ module.exports = {
   computeDelta,
   resolve,
   undo,
+  previewUndo,
+  adminFinishGame,
   adminSetTeam,
   adminSetCurrentTeam,
   adminSkipTurn,

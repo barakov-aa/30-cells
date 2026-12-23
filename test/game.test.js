@@ -228,8 +228,8 @@ test('удаление текущей команды не ломает очер�
 
 // ---------- Уникальность слов в рамках игры ----------
 
-function drawTurn(game, deck, faceIdx) {
-  G.roll(game, deck, seq(at(faceIdx, 6), Math.random()));
+function drawTurn(game, deck, faceIdx, faceCount = G.DIE_FACES.length) {
+  G.roll(game, deck, seq(at(faceIdx, faceCount), Math.random()));
   const turn = game.turn;
   G.adminCancelTurn(game);
   return turn;
@@ -251,20 +251,54 @@ test('за всю игру ни одна карточка не выпадает 
   assert.equal(seen.size, cards.talk.length);
 });
 
-test('когда категория закончилась, задание заменяется другой категорией', () => {
+test('пустая грань пропадает до броска, новая карточка возвращает её без сброса', () => {
   const game = setup(1);
   const deck = { ...cards, talk: ['Один'] };
   assert.equal(drawTurn(game, deck, 1).card, 'Один');
-  const turn = drawTurn(game, deck, 1);
-  assert.notEqual(turn.category, 'talk');
-  assert.equal(turn.substitutedFrom, 'talk');
-  assert.ok(game.log.some((e) => e.text.includes('закончились карточки')));
+  const empty = drawTurn(game, deck, 1, 5);
+  assert.equal(empty.face, 'gestures');
+  assert.equal(empty.category, empty.face);
+  assert.ok(!empty.substitutedFrom);
+  assert.ok(!game.log.some((e) => e.text.includes('задание заменено')));
+  // Редактор передаёт новую колоду. Вариант уже показанного слова не открывает грань.
+  const duplicate = { ...deck, talk: [' ОДИН! '] };
+  assert.equal(drawTurn(game, duplicate, 1, 5).face, 'gestures');
+  const updated = { ...duplicate, talk: [...duplicate.talk, 'Два'] };
+  const again = drawTurn(game, updated, 1);
+  assert.equal(again.face, 'talk');
+  assert.equal(again.card, 'Два');
+  assert.equal(G.remainingCards(game, updated).talk, 0);
+  assert.equal(drawTurn(game, updated, 1, 5).face, 'gestures');
+});
+
+test('все сочетания колод дают равные доли только доступным граням', () => {
+  const keys = ['yesno', 'talk', 'gestures', 'music', 'drawing', 'random'];
+  for (let mask = 1; mask < 64; mask += 1) {
+    const deck = Object.fromEntries(keys.map((key, i) => [key, mask & (1 << i) ? [key] : []]));
+    const expected = keys.filter((key) => deck[key].length);
+    if (!deck.random.length && (deck.talk.length || deck.gestures.length || deck.drawing.length)) expected.push('random');
+    // По две точки в каждом интервале, включая крайние значения генератора.
+    for (let i = 0; i < expected.length; i += 1) {
+      for (const edge of [0.001, 0.999]) {
+        const game = setup(1);
+        const turn = G.roll(game, deck, seq((i + edge) / expected.length, edge, 0));
+        assert.equal(turn.face, expected[i], `маска ${mask}, грань ${i}`);
+        if (turn.face === 'random') {
+          assert.ok(['talk', 'gestures', 'drawing'].includes(turn.category));
+          assert.equal(turn.fromPool, Boolean(deck.random.length));
+        } else {
+          assert.equal(turn.category, turn.face);
+        }
+        assert.equal(turn.card, turn.fromPool ? 'random' : turn.category);
+      }
+    }
+  }
 });
 
 test('когда закончились все карточки заданий — понятная ошибка', () => {
   const game = setup(1);
   const deck = { yesno: ['а'], talk: ['б'], gestures: ['в'], music: ['г / д'], drawing: ['е'], movies: [['1', '2', '3', '4', '5']] };
-  for (let i = 0; i < 5; i += 1) drawTurn(game, deck, i);
+  for (let i = 0; i < 5; i += 1) drawTurn(game, deck, 0);
   assert.throws(() => G.roll(game, deck, seq(0.1, 0.1)), /уже использованы/);
   assert.equal(game.turn, null);
 });
@@ -274,8 +308,8 @@ test('одинаковое слово в разных категориях ра�
   const deck = { ...cards, talk: ['Самолёт'], drawing: ['самолет'], music: ['Небо / САМОЛЁТ'] };
   assert.equal(drawTurn(game, deck, 1).card, 'Самолёт');
   // Карточки других категорий с тем же словом по-прежнему доступны.
-  assert.equal(drawTurn(game, deck, 4).card, 'самолет');
-  assert.equal(drawTurn(game, deck, 3).card, 'Небо / САМОЛЁТ');
+  assert.equal(drawTurn(game, deck, 3, 5).card, 'самолет');
+  assert.equal(drawTurn(game, deck, 2, 4).card, 'Небо / САМОЛЁТ');
   assert.equal(G.remainingCards(game, deck).talk, 0);
   assert.equal(G.remainingCards(game, deck).drawing, 0);
   assert.equal(G.remainingCards(game, deck).music, 0);
@@ -295,7 +329,7 @@ test('одинаковые строки в колоде считаются од�
   const deck = { ...cards, talk: ['Кот', 'кот', 'Пёс'] };
   const got = [drawTurn(game, deck, 1).card, drawTurn(game, deck, 1).card];
   assert.deepEqual(got.map(G.normalizeWord).sort(), ['кот', 'пес']);
-  assert.equal(drawTurn(game, deck, 1).substitutedFrom, 'talk');
+  assert.equal(drawTurn(game, deck, 1, 5).face, 'gestures');
 });
 
 test('если карточки «Кино» закончились, на клетке 10 бросают кубик', () => {
@@ -554,17 +588,45 @@ test('обычные грани кубика не берут слова из п�
   assert.equal(G.remainingCards(game, deck).random, 1);
 });
 
-test('если колоды «?»-заданий закончились, «?» не переходит на «Да / Нет» и песни', () => {
+test('«?» выбирает задания из оставшихся колод и исчезает, когда доступны только «Да / Нет» и песни', () => {
   const game = setup(1);
   const deck = { ...withPool([]), talk: ['б'], gestures: ['в'], drawing: ['г'] };
-  for (let i = 0; i < 3; i += 1) {
-    G.roll(game, deck, seq(RANDOM_FACE, at(i, 3), 0.1));
+  for (const category of ['talk', 'gestures', 'drawing']) {
+    const turn = G.roll(game, deck, seq(0.999, 0, 0));
+    assert.equal(turn.face, 'random');
+    assert.equal(turn.category, category);
     G.adminCancelTurn(game);
   }
-  assert.throws(() => G.roll(game, deck, seq(RANDOM_FACE, 0.1, 0.1)), /уже использованы/);
-  // Обычные грани при этом работают.
-  G.roll(game, deck, seq(at(3, 6), 0.1));
-  assert.equal(game.turn.category, 'music');
+  assert.equal(drawTurn(game, deck, 1, 2).face, 'music');
+  assert.equal(drawTurn(game, deck, 0, 2).face, 'yesno');
+  deck.random.push('Новое слово гостя');
+  const turn = drawTurn(game, deck, 2, 3);
+  assert.equal(turn.face, 'random');
+  assert.equal(turn.fromPool, true);
+  assert.equal(turn.card, 'Новое слово гостя');
+  assert.equal(drawTurn(game, deck, 1, 2).face, 'music');
+});
+
+test('когда закончились все задания, партию можно продолжить с новой карточкой', () => {
+  const game = setup(1);
+  const deck = { music: ['Раз / Два'] };
+  assert.equal(drawTurn(game, deck, 0, 1).face, 'music');
+  const before = JSON.stringify(game);
+  assert.throws(() => G.roll(game, deck), /Добавьте новые/);
+  assert.equal(JSON.stringify(game), before);
+  deck.music.push('Три / Четыре');
+  assert.equal(drawTurn(game, deck, 0, 1).card, 'Три / Четыре');
+});
+
+test('«Кино» на клетке 21 возвращается после пополнения, пока колода пуста работает обычный кубик', () => {
+  const game = setup(1);
+  game.teams[0].position = 21;
+  const deck = { yesno: ['Персонаж'], movies: [['А', 'Б', 'В', 'Г', 'Д']] };
+  assert.equal(drawTurn(game, deck, 0).kind, 'movie');
+  assert.equal(drawTurn(game, deck, 0, 1).face, 'yesno');
+  const next = ['Е', 'Ж', 'З', 'И', 'К'];
+  deck.movies.push(next);
+  assert.deepEqual(drawTurn(game, deck, 0).card, next);
 });
 
 test('код приглашения — 6 цифр без ведущего нуля, занятые коды пропускаются', () => {
@@ -715,4 +777,203 @@ test('планшет: результат во время таймера оста
   G.stopTimer(game);
   G.finishTurn(game, { success: false });
   assert.equal(game.turn, null);
+});
+
+// ---------- Подтверждение отмены ведущим ----------
+
+test('отмена результата и броска — два шага, показанная карточка не возвращается', () => {
+  const game = setup();
+  const team = G.currentTeam(game);
+  G.adminSetTeam(game, team.id, { position: 12, traps: [12, 14] });
+  const turn = G.roll(game, cards, seq(at(1, 6), 0), COMPLICATIONS);
+  G.setDouble(game, true);
+  G.startTimer(game);
+  G.finishTurn(game, { success: true });
+  const result = G.previewUndo(game);
+  assert.equal(result.action, 'Отменить результат');
+  assert.match(result.label, /Команда 1.*успех/);
+  assert.match(result.next, /Ход 1.*Команда 1.*результат/);
+  assert.ok(result.changes.some(([, from, to]) => from === '14' && to === '12'));
+  assert.ok(!JSON.stringify(result).includes(turn.card));
+  G.undo(game, result.token);
+  assert.deepEqual([game.turn.id, game.turn.phase, team.position, team.doubles], [turn.id, 'result', 12, 2]);
+  assert.deepEqual(team.triggeredTraps, [12]);
+  const before = JSON.stringify(game);
+  const roll = G.previewUndo(game);
+  assert.equal(roll.action, 'Отменить бросок');
+  assert.match(roll.note, /останутся использованными/);
+  assert.equal(JSON.stringify(game), before);
+  G.undo(game, roll.token);
+  assert.equal(game.turn, null);
+  assert.equal(team.doubles, 3);
+  assert.deepEqual(team.traps, [12, 14]);
+  assert.deepEqual(team.triggeredTraps, []);
+  assert.ok(!G.availableCards(game, 'talk', cards).includes(turn.card));
+  assert.equal(G.previewUndo(game).action, 'Отменить правку');
+});
+
+test('новый бросок отменяется раньше результата предыдущей команды', () => {
+  const game = setup();
+  playTurn(game, 'yesno', { success: true });
+  const first = game.lastTurn;
+  const prev = G.previewUndo(game);
+  const turn = G.roll(game, cards, seq(at(1, 6), 0));
+  assert.throws(() => G.undo(game, prev.token), /изменилась/);
+  const roll = G.previewUndo(game);
+  G.startTimer(game);
+  assert.throws(() => G.undo(game, roll.token), /изменилась/);
+  assert.equal(game.turn.id, turn.id);
+  const current = G.previewUndo(game).token;
+  G.undo(game, current);
+  assert.throws(() => G.undo(game, current), /изменилась/);
+  assert.equal(game.lastTurn.id, first.id);
+  assert.equal(game.currentTeamIdx, 1);
+  assert.equal(game.teams[0].position, 4);
+  assert.equal(game.usedCardKeys.length, 2);
+});
+
+test('ошибочную победу можно исправить на той же карточке без повторной оплаты удвоения', () => {
+  const game = setup();
+  const team = G.currentTeam(game);
+  team.position = 29;
+  playTurn(game, 'talk', { success: true }, { doubled: true });
+  assert.equal(game.status, 'finished');
+  const step = G.previewUndo(game);
+  assert.ok(step.changes.some(([, from, to]) => from === 'Завершена' && to === 'Идёт игра'));
+  G.undo(game, step.token);
+  assert.equal(game.winnerTeamId, null);
+  assert.equal(game.status, 'playing');
+  assert.equal(team.turnsTaken, 0);
+  G.resolve(game, { success: false });
+  assert.equal(team.position, 27);
+  assert.equal(team.doubles, 2);
+  assert.equal(game.usedCardKeys.length, 1);
+});
+
+test('при отмене «Кино» и «?» остаются использованными карточки из нужной колоды', () => {
+  const deck = withPool(['Личный вопрос']);
+  for (const kind of ['movies', 'random']) {
+    const game = setup();
+    if (kind === 'movies') game.teams[0].position = 10;
+    const turn = G.roll(game, deck, seq(RANDOM_FACE, 0, 0));
+    const step = G.previewUndo(game);
+    if (kind === 'movies') assert.equal(step.action, 'Отменить карточку');
+    G.undo(game, step.token);
+    assert.ok(!G.availableCards(game, kind, deck).some((c) => String(c) === String(turn.card)));
+    assert.equal(game.usedCardKeys.length, 1);
+  }
+});
+
+test('отмена сброса после перезапуска сохраняет показанные карточки обеих партий и состав', () => {
+  const old = setup();
+  const team = G.currentTeam(old);
+  G.adminSetTeam(old, team.id, { position: 12, traps: [12, 23] });
+  G.adminSetBoost(old, true);
+  const first = G.roll(old, cards, seq(at(1, 6), 0), COMPLICATIONS);
+  G.startTimer(old);
+  G.finishTurn(old, { success: true });
+  const expected = JSON.parse(JSON.stringify(old));
+  G.resetGame(old);
+  assert.equal(old.lastTurn, null);
+  assert.equal(old.usedCardKeys.length, 0);
+  const guest = G.addPlayer(old, 'Гость');
+  G.startGame(old);
+  const second = G.roll(old, cards, seq(at(1, 6), 0.99));
+  assert.notEqual(first.card, second.card);
+  G.undo(old); // бросок
+  G.undo(old); // старт
+  const game = JSON.parse(JSON.stringify(old));
+  const step = G.previewUndo(game);
+  assert.equal(step.action, 'Отменить сброс');
+  G.undo(game, step.token);
+  for (const key of ['teams', 'boost', 'status', 'usedComplications', 'lastTurn', 'currentTeamIdx', 'turnNumber']) {
+    assert.deepEqual(game[key], expected[key], key);
+  }
+  assert.equal(game.players[guest.id].name, 'Гость');
+  assert.equal(game.usedCardKeys.length, 2);
+  for (const turn of [first, second]) assert.ok(!G.availableCards(game, 'talk', cards).includes(turn.card));
+});
+
+test('правка команды применяется и отменяется целиком, невалидные и пустые правки не засоряют историю', () => {
+  const game = setup();
+  const team = G.currentTeam(game);
+  const n = game.history.length;
+  const before = JSON.stringify(team);
+  assert.throws(() => G.adminSetTeam(game, team.id, { position: 20, doubles: 2, traps: [50] }), G.GameError);
+  G.adminSetTeam(game, team.id, { position: 1, doubles: 3, traps: team.traps });
+  assert.equal(JSON.stringify(team), before);
+  assert.equal(game.history.length, n);
+  G.adminSetTeam(game, team.id, { position: 20, doubles: 2, traps: [19] });
+  assert.equal(game.history.length, n + 1);
+  G.undo(game, G.previewUndo(game).token);
+  assert.equal(JSON.stringify(team), before);
+  G.adminRegenerateTraps(game, { count: 0 });
+  G.undo(game);
+  assert.equal(game.trapsPerTeam, 3);
+  assert.equal(JSON.stringify(team), before);
+});
+
+test('при отмене пропуска, передачи и завершения восстанавливается остаток времени', () => {
+  for (const interrupt of [G.adminSkipTurn, (g) => G.adminSetCurrentTeam(g, g.teams[1].id), G.adminFinishGame]) {
+    const game = setup();
+    const turn = G.roll(game, cards, () => 0);
+    G.startTimer(game, 1000);
+    interrupt(game);
+    game.history.at(-1).ts = turn.endsAt - 12500;
+    const step = G.previewUndo(game, 200000);
+    assert.match(step.next, /13 сек/);
+    G.undo(game, step.token, 250000);
+    assert.equal(game.turn.endsAt, 262500);
+    assert.equal(game.currentTeamIdx, 0);
+    assert.equal(game.turn.phase, 'timer');
+    assert.equal(game.turn.id, turn.id);
+  }
+});
+
+test('отмена настройки не перематывает активный таймер и не стирает рисунок', () => {
+  const game = setup();
+  const turn = G.roll(game, cards, seq(at(4, 6), 0));
+  G.adminSetBoost(game, true);
+  G.setDouble(game, true);
+  G.startTimer(game);
+  turn.strokes.push({ points: [[0, 0]] });
+  const preview = G.previewUndo(game);
+  assert.match(preview.next, /продолжит/);
+  G.undo(game, preview.token);
+  assert.equal(game.boost, false);
+  assert.equal(game.turn.endsAt, turn.endsAt);
+  assert.equal(game.turn.strokes.length, 1);
+  assert.equal(game.teams[0].doubles, 2);
+});
+
+test('снимок предыдущей версии сохраняет текущие ловушки и ускорение, если полей ещё нет', () => {
+  const game = setup();
+  const team = G.currentTeam(game);
+  game.boost = true;
+  team.traps = [17];
+  G.adminSetTeam(game, team.id, { position: 10 });
+  const entry = game.history.at(-1);
+  delete entry.id;
+  delete entry.action;
+  delete entry.state.boost;
+  delete entry.state.teams[0].traps;
+  G.undo(game, G.previewUndo(game).token);
+  assert.deepEqual(team.traps, [17]);
+  assert.equal(team.position, 1);
+  assert.equal(game.boost, true);
+});
+
+test('сброс старого формата предупреждает о неполной истории и исключает известные карточки', () => {
+  const game = setup();
+  playTurn(game, 'yesno', { success: true });
+  const used = game.usedCardKeys.slice();
+  G.resetGame(game);
+  const old = game.history.at(-1);
+  old.label = 'сброс игры';
+  delete old.state.usedCardKeys;
+  delete old.state.usedComplications;
+  const step = G.previewUndo(game);
+  assert.match(step.note, /старой версии/);
+  G.undo(game, step.token);
+  assert.deepEqual(game.usedCardKeys, used);
 });

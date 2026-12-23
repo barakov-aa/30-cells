@@ -211,9 +211,20 @@ app.get('/api/admin/cards', requireAdmin, (req, res) => {
   res.json({ cards: store.getCards(), categories: { ...G.CATEGORIES, [G.GUEST_POOL]: G.GUEST_POOL_INFO } });
 });
 
+// Сразу обновляем счётчики в открытых панелях, в том числе если ведущий
+// редактирует карточки в другой вкладке. У каждой партии свои использованные карточки.
+function refreshCardCounts() {
+  for (const socket of io.sockets.sockets.values()) {
+    if (!socket.data.admin) continue;
+    const game = store.getGame(socket.data.gameId);
+    if (game) socket.emit('state', viewFor(game, socket.data));
+  }
+}
+
 app.put('/api/admin/cards', requireAdmin, (req, res) => {
   try {
     const cards = store.setCards(req.body?.cards);
+    refreshCardCounts();
     // Повторы слов разрешены; список нужен только для подсказок.
     res.json({ cards, duplicates: G.duplicateWords(cards) });
   } catch (err) {
@@ -222,7 +233,9 @@ app.put('/api/admin/cards', requireAdmin, (req, res) => {
 });
 
 app.post('/api/admin/cards/reset', requireAdmin, (req, res) => {
-  res.json({ cards: store.resetCards() });
+  const cards = store.resetCards();
+  refreshCardCounts();
+  res.json({ cards });
 });
 
 app.get('/api/admin/complications', requireAdmin, (req, res) => {
@@ -389,7 +402,6 @@ function viewFor(game, viewer) {
       turn.cardHidden = true;
     }
   }
-  const lastUndo = game.history[game.history.length - 1];
   return {
     serverNow: Date.now(),
     id: game.id,
@@ -410,7 +422,7 @@ function viewFor(game, viewer) {
     winnerTeamId: game.winnerTeamId,
     log: game.log.slice(-60),
     cardsLeft: viewer.admin ? G.remainingCards(game, store.getCards()) : undefined,
-    undo: viewer.admin && lastUndo ? { label: lastUndo.label, count: game.history.length } : null,
+    undo: viewer.admin ? G.previewUndo(game) : null,
     me: viewer.admin ? { admin: true } : viewer.screen ? { screen: true } : viewer.tablet ? { tablet: true } : viewer.playerId ? { playerId: viewer.playerId } : null,
   };
 }
@@ -479,11 +491,13 @@ const TURN_ACTIONS = {
 
 const ADMIN_ACTIONS = {
   startGame: (game) => G.startGame(game),
-  resetGame: (game) => G.resetGame(game),
-  undo: (game) => G.undo(game),
+  resetGame: (game) => G.resetGame(game, store.getCards()),
+  undo: (game, ctx, p) => {
+    if (!p.token) throw new G.GameError('Обновите страницу, чтобы увидеть изменения перед отменой.');
+    G.undo(game, p.token);
+  },
   skipTurn: (game) => G.adminSkipTurn(game),
   setBoost: (game, ctx, p) => G.adminSetBoost(game, p.on),
-  cancelTurn: (game) => G.adminCancelTurn(game),
   setCurrentTeam: (game, ctx, p) => G.adminSetCurrentTeam(game, p.teamId),
   setTeam: (game, ctx, p) => G.adminSetTeam(game, p.teamId, p),
   moveTeam: (game, ctx, p) => G.adminMoveTeam(game, p.teamId, p.direction),
@@ -511,11 +525,7 @@ const ADMIN_ACTIONS = {
     game.code = G.newJoinCode(store.isCodeTaken);
     game.legacyCodes = [];
   },
-  finishGame: (game) => {
-    game.status = 'finished';
-    game.turn = null;
-    G.log(game, 'Администратор завершил игру');
-  },
+  finishGame: (game) => G.adminFinishGame(game),
 };
 
 async function kickPlayer(game, playerId) {

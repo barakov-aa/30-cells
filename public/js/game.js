@@ -37,7 +37,10 @@
   });
 
   socket.on('connect', () => setConn(true));
-  socket.on('disconnect', () => setConn(false));
+  socket.on('disconnect', () => {
+    setConn(false);
+    invalidateUndo('Связь прервалась. После подключения проверьте действие ещё раз.');
+  });
   socket.on('fatal', ({ message, login }) => {
     socket.disconnect();
     if (login) location.href = '/admin';
@@ -52,6 +55,9 @@
   socket.on('state', (s) => {
     clockOffset = s.serverNow - Date.now();
     state = s;
+    if (undoDialog.open && undoDialog.dataset.token !== state.undo?.token) {
+      invalidateUndo('Игра изменилась. Закройте окно и проверьте действие ещё раз.');
+    }
     render();
   });
 
@@ -563,6 +569,49 @@
     renderMusicCtl();
   }
 
+  // Диалог живёт вне панели. При обновлении нельзя подменять действие под пальцем.
+  const undoDialog = $('#undo-dialog');
+  const confirmUndo = $('#undo-confirm');
+  function invalidateUndo(message) {
+    if (!undoDialog.open) return;
+    confirmUndo.disabled = true;
+    $('#undo-error').textContent = message;
+    $('#undo-error').classList.remove('hidden');
+  }
+
+  function showUndo(token) {
+    const step = state.undo;
+    if (!socket.connected) return toast('Нет связи с сервером', true);
+    if (!step || step.token !== token) return toast('Игра изменилась. Проверьте последнее действие.', true);
+    undoDialog.dataset.token = token;
+    $('#undo-title').textContent = `${step.action}?`;
+    $('#undo-label').textContent = step.label;
+    $('#undo-table').classList.toggle('hidden', !step.changes.length);
+    $('#undo-table tbody').innerHTML = step.changes.map(([field, from, to]) =>
+      `<tr><th scope="row">${esc(field)}</th><td>${esc(from)}</td><td>${esc(to)}</td></tr>`).join('');
+    $('#undo-next').textContent = step.next;
+    $('#undo-note').textContent = step.note;
+    $('#undo-error').classList.add('hidden');
+    confirmUndo.textContent = step.action;
+    confirmUndo.disabled = false;
+    undoDialog.showModal();
+    $('.undo-body').scrollTop = 0;
+  }
+
+  $('#undo-back').addEventListener('click', () => undoDialog.close());
+  confirmUndo.addEventListener('click', () => {
+    const token = undoDialog.dataset.token;
+    if (!socket.connected || token !== state.undo?.token) return invalidateUndo('Игра изменилась. Проверьте действие ещё раз.');
+    confirmUndo.disabled = true;
+    socket.timeout(5000).emit('action', { type: 'undo', token }, (err, res) => {
+      if (!undoDialog.open || undoDialog.dataset.token !== token) return;
+      if (err) return invalidateUndo('Нет ответа сервера. Проверьте состояние игры.');
+      if (!res?.ok) return invalidateUndo(res?.error || 'Не удалось отменить действие.');
+      undoDialog.close();
+      toast('Действие отменено');
+    });
+  });
+
   let adminDirty = false;
   function renderAdmin() {
     const el = $('#admin');
@@ -604,10 +653,12 @@
         ${playing ? '<button data-act="skip">⏭ Пропустить ход</button>' : ''}
         ${state.status !== 'finished' ? `<button data-act="toggle-boost" class="${state.boost ? 'boost-on' : ''}"
           title="Если игра затянулась: баллы за правильные ответы ×${config.boostMultiplier}. Нажмите ещё раз, чтобы выключить">⚡ Ускорение ×${config.boostMultiplier}: ${state.boost ? 'вкл' : 'выкл'}</button>` : ''}
-        ${playing && state.turn ? '<button data-act="cancel-turn">↩ Отменить бросок</button>' : ''}
-        <button data-act="undo" ${state.undo ? '' : 'disabled'} title="${esc(state.undo ? `Отменить: ${state.undo.label}` : '')}">⎌ Отменить${state.undo ? ` (${state.undo.count})` : ''}</button>
       </div>
-      ${state.undo ? `<div class="muted small" style="margin-top:4px">Последнее действие: ${esc(state.undo.label)}</div>` : ''}
+      <div class="undo-panel">
+        ${state.undo ? `<div class="small">${esc(state.undo.label)}</div>
+          <button type="button" data-act="undo" data-token="${esc(state.undo.token)}" aria-haspopup="dialog">↶ ${esc(state.undo.action)}…</button>`
+          : '<span class="muted small">Пока нечего отменять</span>'}
+      </div>
       ${state.cardsLeft ? `<div class="small" style="margin-top:8px" title="Каждая карточка выпадает в игре один раз. «Сбросить игру» возвращает все карточки.">
         <span class="muted">Осталось карточек:</span>
         ${Object.entries(state.cardsLeft).map(([key, n]) =>
@@ -709,14 +760,13 @@
       case 'skip':
         if (confirm(`Пропустить ход команды «${currentTeam()?.name}»?`)) send('skipTurn');
         return undefined;
-      case 'cancel-turn': return send('cancelTurn');
       case 'toggle-boost': return send('setBoost', { on: !state.boost });
-      case 'undo': return send('undo');
+      case 'undo': return showUndo(btn.dataset.token);
       case 'finish-game':
         if (confirm('Завершить игру без победителя?')) send('finishGame');
         return undefined;
       case 'reset-game':
-        if (confirm('Сбросить игру? Все фишки вернутся на старт, удвоения восстановятся.')) send('resetGame');
+        if (confirm('Начать новую партию? Фишки вернутся на старт, ловушки изменятся, ускорение выключится. Все карточки снова смогут выпасть. При отмене сброса показанные карточки останутся использованными.')) send('resetGame');
         return undefined;
       case 'team-up': return send('moveTeam', { teamId, direction: -1 });
       case 'team-down': return send('moveTeam', { teamId, direction: 1 });
@@ -735,11 +785,7 @@
         return undefined;
       case 'save-team': {
         const get = (name) => teamEl.querySelector(`[name="${name}"]`).value;
-        const res = await send('setTeam', { teamId, position: get('position'), doubles: get('doubles') });
-        if (res?.ok) {
-          const trapRes = await send('setTraps', { teamId, cells: get('traps') });
-          if (!trapRes?.ok) return undefined;
-        }
+        const res = await send('setTeam', { teamId, position: get('position'), doubles: get('doubles'), traps: get('traps') });
         if (res?.ok) {
           document.activeElement?.blur();
           toast('Сохранено');

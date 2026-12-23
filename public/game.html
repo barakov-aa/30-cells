@@ -98,6 +98,24 @@
     </aside>
   </div>
 
+  <dialog id="undo-dialog" aria-labelledby="undo-title" aria-describedby="undo-label undo-next">
+    <div class="undo-body">
+      <h2 id="undo-title"></h2>
+      <p id="undo-label"></p>
+      <table id="undo-table">
+        <thead><tr><th>Что изменится</th><th>Сейчас</th><th>После отмены</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="undo-next"><b>После отмены</b><div id="undo-next"></div></div>
+      <p class="small" id="undo-note"></p>
+      <p role="alert" id="undo-error" class="hidden"></p>
+    </div>
+    <div class="undo-footer">
+      <button type="button" id="undo-back" autofocus>Оставить как есть</button>
+      <button type="button" class="primary" id="undo-confirm"></button>
+    </div>
+  </dialog>
+
   <script src="/socket.io/socket.io.js"></script>
   <script src="/js/common.js"></script>
   <script src="/js/sounds.js"></script>

@@ -355,6 +355,39 @@ label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 
 }
 .team-pick .team-option.mine { border-color: var(--accent); }
 
+/* Предпросмотр одного шага отмены в панели ведущего */
+.undo-panel {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0;
+  padding: 10px 12px; background: var(--surface-2); border-radius: 12px;
+}
+.undo-panel div { flex: 1 1 140px; overflow-wrap: anywhere; font-weight: 600; }
+.undo-panel button { background: var(--surface); font-weight: 600; }
+#undo-dialog {
+  width: min(490px, calc(100% - 24px)); max-width: none; max-height: 90vh; max-height: 90dvh;
+  border: 1px solid var(--border); border-radius: 18px; padding: 0;
+  background: var(--surface); color: var(--text); box-shadow: 0 16px 70px #190e0644;
+}
+#undo-dialog[open] { display: flex; flex-direction: column; }
+#undo-dialog::backdrop { background: #1b120d88; }
+.undo-body { padding: 22px; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+#undo-title { margin: 0 0 4px; font-size: 1.35rem; }
+#undo-label { margin: 0 0 16px; }
+#undo-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .88rem; }
+#undo-table th, #undo-table td { text-align: left; padding: 7px 4px; border-bottom: 1px solid var(--border); }
+#undo-table thead th { font-size: .8rem; color: var(--muted); }
+#undo-table th:first-child { width: 42%; padding-left: 0; }
+#undo-table tbody th { font-weight: 400; }
+#undo-table td:last-child { font-weight: 700; }
+.undo-next { margin-top: 16px; padding: 12px 14px; border-left: 4px solid var(--accent-2); background: var(--surface-2); border-radius: 8px; }
+#undo-next { margin-top: 3px; }
+#undo-note { margin: 12px 0 0; }
+#undo-error { margin: 12px 0 0; font-weight: 600; }
+.undo-footer { border-top: 1px solid var(--border); padding: 14px 20px; display: flex; justify-content: flex-end; gap: 10px; }
+.undo-footer button { min-height: 44px; }
+@media (max-width: 470px) {
+  .undo-body { padding: 16px; }
+  .undo-footer { flex-direction: column-reverse; gap: 6px; padding: 12px 16px; }
+}
 .admin-team { border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
 .admin-team + .admin-team { margin-top: 10px; }
 .admin-team .fields { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 8px; }
